@@ -38,9 +38,10 @@ export const CONFIG = {
   voidHigh: 104,
 
   palette: {
-    skyLow: 0x18a89c,
+    skyLow: 0x12918f,
     skyHigh: 0x52217d,
     horizon: 0x8f5fd0,
+    skyRim: 0x35e4cd,
     fog: 0x3b2f70,
     fogNear: 54,
     fogFar: 196,

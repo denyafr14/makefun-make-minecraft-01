@@ -75,14 +75,15 @@ function stageMineScene(game, cx, cz) {
 function stageBridge(game, ox, oz) {
   const base = game.world.topSolid(ox, oz, 40);
   const under = game.world.bottomSolid(ox, oz, 40);
-  const palette = [MOSS, STONE, NIGHT, AMBER, STONE];
   for (let y = base + 1; y < under - 1; y++) {
     const level = y - base;
     const radius = level % 11 === 0 ? 2 : 1;
+    // Stone shaft with banded nightstone, amber every sixth course and a lumen seam every thirteenth.
+    const id = level % 13 === 12 ? LUMEN : level % 6 === 5 ? AMBER : level % 4 === 3 ? NIGHT : STONE;
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dz = -radius; dz <= radius; dz++) {
         if (radius > 1 && Math.abs(dx) === 2 && Math.abs(dz) === 2) continue;
-        paint(game, ox + dx, y, oz + dz, palette[(level + Math.abs(dx) + Math.abs(dz)) % palette.length]);
+        paint(game, ox + dx, y, oz + dz, id);
       }
     }
   }
@@ -133,9 +134,9 @@ export function applyShot(game, name) {
     game.highlight.position.set(cx - 5.5, top - 0.5, cz + 0.5);
   } else if (name === 'flip') {
     setGravity(game, true);
-    stageBridge(game, 26, 30);
-    game.camera.position.set(34, 48, 56);
-    aim(game.camera, 34, 50, 12, Math.PI);
+    stageBridge(game, 27, 31);
+    game.camera.position.set(39, 50, 51);
+    aim(game.camera, 34, 59, 24, Math.PI);
     game.stats.crystals = 3;
     game.hud.setCrystals(3);
     game.hud.setNearest(9);
@@ -156,11 +157,15 @@ export function applyShot(game, name) {
     game.hud.flash('Crystal 4 of 6 — the bridge reaches the sky island', 6);
   }
 
+  // Two frames are enough for the staged frame to be rendered. Stop the loop afterwards so a
+  // headless capture's network-idle wait can settle while the still frame stays on screen.
   let frames = 0;
   const tick = () => {
     frames++;
-    if (frames > 2) window.__shotReady = true;
-    else requestAnimationFrame(tick);
+    if (frames >= 2) {
+      window.__shotReady = true;
+      game.stopped = true;
+    } else requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
 }

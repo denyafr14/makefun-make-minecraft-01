@@ -48,12 +48,18 @@ export class Input {
       this.handlers.onLockChange?.(this.locked);
     });
     canvas.addEventListener('click', () => {
-      if (!this.locked) this.lock();
+      if (this.locked) return;
+      if (this.handlers.onCanvasClick && !this.handlers.onCanvasClick()) return;
+      this.lock();
     });
   }
 
   lock() {
-    if (this.canvas.requestPointerLock) this.canvas.requestPointerLock();
+    if (!this.canvas.requestPointerLock) return;
+    // Newer Chrome returns a promise that rejects without a user gesture; a paused or
+    // programmatic restart must not leave an unhandled rejection in the console.
+    const request = this.canvas.requestPointerLock();
+    if (request && typeof request.catch === 'function') request.catch(() => {});
   }
 
   onKeyDown(e) {

@@ -37,9 +37,6 @@ export class Hud {
       e.stopPropagation();
       this.onStart?.();
     });
-    window.addEventListener('keydown', (e) => {
-      if (e.code === 'KeyR') this.onRestart?.();
-    });
   }
 
   buildPips() {

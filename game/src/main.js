@@ -33,6 +33,7 @@ class Game {
     this.sound = new Sound();
     this.state = 'title';
     this.frozen = false;
+    this.stopped = false;
     this.flipCount = 0;
     this.roll = 0;
     this.elapsed = 0;
@@ -59,6 +60,7 @@ class Game {
       onRestart: () => this.restart(),
       onSelect: (i) => this.hud.setSelection(i),
       onLockChange: (locked) => this.onLockChange(locked),
+      onCanvasClick: () => this.state === 'play',
     });
     this.hud.setSelection(0);
     this.hud.setGravity(false);
@@ -82,6 +84,7 @@ class Game {
       low: { value: new THREE.Color(CONFIG.palette.skyLow) },
       high: { value: new THREE.Color(CONFIG.palette.skyHigh) },
       horizon: { value: new THREE.Color(CONFIG.palette.horizon) },
+      rim: { value: new THREE.Color(CONFIG.palette.skyRim) },
     };
     const material = new THREE.ShaderMaterial({
       uniforms,
@@ -99,13 +102,16 @@ class Game {
         uniform vec3 low;
         uniform vec3 high;
         uniform vec3 horizon;
+        uniform vec3 rim;
         varying vec3 vPos;
         void main() {
           float h = normalize(vPos).y;
-          vec3 col = mix(low, horizon, smoothstep(-0.65, 0.02, h));
-          col = mix(col, high, smoothstep(0.0, 0.72, h));
-          float band = exp(-pow(h * 5.2, 2.0));
-          col += horizon * band * 0.12;
+          // Two-tone sky: teal below the horizon, violet above it, so a flipped view reads at once.
+          vec3 below = mix(low, rim, smoothstep(-0.85, 0.0, h));
+          vec3 above = mix(horizon, high, smoothstep(0.0, 0.62, h));
+          vec3 col = mix(below, above, smoothstep(-0.02, 0.02, h));
+          float band = exp(-pow(h * 5.5, 2.0));
+          col += rim * band * 0.07;
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -201,7 +207,7 @@ class Game {
   }
 
   restart() {
-    if (this.state === 'shot') return;
+    if (this.state === 'shot' || this.state === 'title') return;
     this.world = new World(SEED);
     this.world.generate();
     this.scene.remove(...this.mesher.meshes.values());
@@ -222,6 +228,7 @@ class Game {
     this.hud.setLives(CONFIG.lives);
     this.hud.setCrystals(0);
     this.hud.showScreen('play');
+    this.input.lock();
     this.hud.flash('New island, same seed — go again', 2.4);
   }
 
@@ -267,6 +274,7 @@ class Game {
   // ---- simulation -------------------------------------------------------
 
   loop(now) {
+    if (this.stopped) return;
     requestAnimationFrame((t) => this.loop(t));
     const dt = Math.min(0.1, Math.max(0, (now - this.lastTime) / 1000));
     this.lastTime = now;
