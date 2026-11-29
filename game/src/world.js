@@ -1,15 +1,21 @@
-// SKYFALL — the voxel world: a seeded generator for the ground island and the inverted sky
-// island above it, the flat block store they live in, ores, caves, trees, flip pads, crystal
-// spots, and the block raycast mining and building aim with.
+// SKYFALL — the voxel world.
+//
+// One flat byte array holds both islands. This module generates them from the seed, keeps
+// the filled vertical range of every column (so meshing never walks empty sky), and answers
+// the block raycast that mining and building aim with.
 
-import { CONFIG, BLOCKS, AIR, MOSS, STONE, NIGHT, PALE, AMBER, LUMEN, PAD, LEAF } from './config.js';
-import { fbm2, noise3, rngStream } from './random.js';
+import { CONFIG, AIR, MOSS, STONE, NIGHT, PALE, AMBER, LUMEN, PAD, LEAF } from './config.js';
+import { fbm2, fbm3, noise3, rngStream } from './random.js';
 
 const W = CONFIG.world.width;
 const D = CONFIG.world.depth;
 const Y0 = CONFIG.world.yMin;
 const Y1 = CONFIG.world.yMax;
-const LAYER = W * D;
+const SPAN = Y1 - Y0;
+const COLUMNS = W * D;
+const CHUNK = CONFIG.world.chunk;
+const CHUNKS_X = Math.ceil(W / CHUNK);
+const CHUNKS_Z = Math.ceil(D / CHUNK);
 
 export class World {
   constructor(seed = CONFIG.seed) {
@@ -18,15 +24,24 @@ export class World {
     this.depth = D;
     this.yMin = Y0;
     this.yMax = Y1;
-    this.blocks = new Uint8Array(LAYER * (Y1 - Y0));
+    this.blocks = new Uint8Array(COLUMNS * SPAN);
+    // Filled [low, high) range per column, in y-relative indices. The mesher uses these to
+    // skip the empty sky above and below an island; set() keeps them current on edits.
+    this.low = new Int16Array(COLUMNS).fill(SPAN);
+    this.high = new Int16Array(COLUMNS).fill(-1);
+    // Chunk keys touched since the last mesh refresh.
     this.dirty = new Set();
     this.crystals = [];
-    this.pads = [];
     this.spawn = { x: CONFIG.ground.cx + 0.5, y: 30, z: CONFIG.ground.cz + 0.5 };
   }
 
+  /** Column index, for the two horizontal axes only. */
+  column(x, z) {
+    return z * W + x;
+  }
+
   index(x, y, z) {
-    return ((y - Y0) * D + z) * W + x;
+    return (y - Y0) * COLUMNS + z * W + x;
   }
 
   inside(x, y, z) {
@@ -34,105 +49,191 @@ export class World {
   }
 
   get(x, y, z) {
-    if (!this.inside(x, y, z)) return AIR;
-    return this.blocks[this.index(x, y, z)];
-  }
-
-  set(x, y, z, id) {
-    if (!this.inside(x, y, z)) return;
-    this.blocks[this.index(x, y, z)] = id;
-    this.markDirty(x, z);
+    return this.inside(x, y, z) ? this.blocks[this.index(x, y, z)] : AIR;
   }
 
   isSolid(x, y, z) {
-    return BLOCKS[this.get(x, y, z)].solid;
+    return this.inside(x, y, z) && this.blocks[this.index(x, y, z)] !== AIR;
   }
 
+  /**
+   * Write one block and keep the column extents and the dirty-chunk set in step. A no-op
+   * write (same id) is ignored so held tools cannot thrash the mesher.
+   */
+  set(x, y, z, id) {
+    if (!this.inside(x, y, z)) return;
+    const at = this.index(x, y, z);
+    if (this.blocks[at] === id) return;
+    this.blocks[at] = id;
+
+    const c = this.column(x, z);
+    const rel = y - Y0;
+    if (id !== AIR) {
+      if (rel < this.low[c]) this.low[c] = rel;
+      if (rel > this.high[c]) this.high[c] = rel;
+    } else if (rel === this.low[c] || rel === this.high[c]) {
+      // We just removed an extreme block, so the real extent may have shrunk.
+      this.rescanColumn(x, z);
+    }
+    this.markDirty(x, z);
+  }
+
+  /**
+   * Mark the chunk holding a column dirty. A block on a chunk border also changes which
+   * faces the neighbouring chunk should draw, so that chunk is rebuilt too.
+   */
   markDirty(x, z) {
-    const c = CONFIG.world.chunk;
-    this.dirty.add(`${Math.floor(x / c)},${Math.floor(z / c)}`);
+    const cx = Math.floor(x / CHUNK);
+    const cz = Math.floor(z / CHUNK);
+    this.dirty.add(`${cx},${cz}`);
+    const lx = x % CHUNK;
+    const lz = z % CHUNK;
+    if (lx === 0 && cx > 0) this.dirty.add(`${cx - 1},${cz}`);
+    if (lx === CHUNK - 1 && cx + 1 < CHUNKS_X) this.dirty.add(`${cx + 1},${cz}`);
+    if (lz === 0 && cz > 0) this.dirty.add(`${cx},${cz - 1}`);
+    if (lz === CHUNK - 1 && cz + 1 < CHUNKS_Z) this.dirty.add(`${cx},${cz + 1}`);
+  }
+
+  /** The filled y range of a column as absolute world coordinates (empty when min > max). */
+  columnRange(x, z) {
+    const c = this.column(x, z);
+    if (this.high[c] < 0) return { min: Y0, max: Y0 - 1 };
+    return { min: this.low[c] + Y0, max: this.high[c] + Y0 };
+  }
+
+  rescanColumn(x, z) {
+    const c = this.column(x, z);
+    let lo = -1;
+    let hi = -1;
+    for (let rel = 0; rel < SPAN; rel++) {
+      if (this.blocks[rel * COLUMNS + c] !== AIR) {
+        if (lo < 0) lo = rel;
+        hi = rel;
+      }
+    }
+    this.low[c] = lo < 0 ? SPAN : lo;
+    this.high[c] = hi;
+  }
+
+  rescanAll() {
+    for (let x = 0; x < W; x++) {
+      for (let z = 0; z < D; z++) this.rescanColumn(x, z);
+    }
   }
 
   // ---- generation -------------------------------------------------------
 
   generate() {
     this.blocks.fill(AIR);
+    this.low.fill(SPAN);
+    this.high.fill(-1);
     this.dirty.clear();
     this.crystals = [];
-    this.pads = [];
-    this.buildGroundIsland();
-    this.buildSkyIsland();
+
+    this.buildGround();
+    this.buildSky();
     this.plantTrees();
     this.placePads();
     this.placeCrystals();
+    // Everything above wrote raw blocks, so rebuild the per-column extents once, here.
+    this.rescanAll();
+
+    const gx = CONFIG.ground.cx;
+    const gz = CONFIG.ground.cz;
     this.spawn = {
-      x: CONFIG.ground.cx + 0.5,
-      y: this.topSolid(CONFIG.ground.cx, CONFIG.ground.cz, 40) + 1.05,
-      z: CONFIG.ground.cz + 0.5,
+      x: gx + 0.5,
+      y: this.topSolid(gx, gz, 48) + 1.05,
+      z: gz + 0.5,
     };
-    for (let cx = 0; cx < W / CONFIG.world.chunk; cx++) {
-      for (let cz = 0; cz < D / CONFIG.world.chunk; cz++) this.dirty.add(`${cx},${cz}`);
+    for (let cx = 0; cx < CHUNKS_X; cx++) {
+      for (let cz = 0; cz < CHUNKS_Z; cz++) this.dirty.add(`${cx},${cz}`);
     }
+    return this;
   }
 
-  /** The ground island: a lens of rock with a rolling mossy top, caves and ore inside. */
-  buildGroundIsland() {
+  /** Write a generated block without touching extents; generate() rescans at the end. */
+  put(x, y, z, id) {
+    if (this.inside(x, y, z)) this.blocks[this.index(x, y, z)] = id;
+  }
+
+  /** A rounded lens of rock with a rolling moss cap; caves and ore seams live inside it. */
+  buildGround() {
     const g = CONFIG.ground;
     const s = this.seed;
     for (let x = 0; x < W; x++) {
       for (let z = 0; z < D; z++) {
-        const r = Math.hypot(x - g.cx, z - g.cz);
-        const edge = g.radius + (fbm2(x * 0.09, z * 0.09, s + 5, 2) - 0.5) * 7;
-        if (r > edge) continue;
-        const fall = Math.min(1, Math.max(0, 1 - r / edge));
-        const hill = fbm2(x * 0.05, z * 0.05, s + 11, 3);
-        const bump = fbm2(x * 0.17, z * 0.17, s + 13, 2);
-        const top = Math.round(9 + hill * 9 + bump * 2.5 + Math.min(1, fall * 1.6) * 2);
-        const bottom = Math.round(top - (3 + 16 * Math.pow(fall, 1.2)));
+        const dist = Math.hypot(x - g.cx, z - g.cz);
+        const edge = g.radius + (fbm2(x * 0.085, z * 0.085, s + 5, 2) - 0.5) * 8;
+        if (dist > edge) continue;
+
+        const rim = Math.min(1, Math.max(0, 1 - dist / edge));
+        const swell = fbm2(x * 0.05, z * 0.05, s + 11, 3);
+        const grain = fbm2(x * 0.18, z * 0.18, s + 13, 2);
+        const top = Math.round(9 + swell * 9 + grain * 2.4 + Math.min(1, rim * 1.7) * 2);
+        const bottom = Math.round(top - (3 + 17 * Math.pow(rim, 1.25)));
+
         for (let y = bottom; y <= top; y++) {
           const depth = top - y;
           let id = depth === 0 ? MOSS : depth < 4 ? STONE : NIGHT;
-          if (depth > 3) {
-            const ore = noise3(x * 0.23 + 3.1, y * 0.23, z * 0.23 + 7.7, s + 31);
-            if (ore > 0.69) id = AMBER;
-            else if (ore < 0.16 && depth > 6) id = LUMEN;
-            else if (ore > 0.55 && depth > 8) id = PALE;
-          }
-          // Caves: tunnels carved out of the body, never breaking the surface skin.
-          if (depth > 2 && y > bottom + 1) {
-            const cave = noise3(x * 0.1, y * 0.15, z * 0.1, s + 77);
-            if (cave > 0.615 && cave < 0.72) id = AIR;
-          }
-          this.blocks[this.index(x, y, z)] = id;
+          if (depth > 3) id = this.oreAt(x, y, z, depth, id);
+          if (depth > 2 && y > bottom + 1 && this.caveAt(x, y, z, s + 77)) id = AIR;
+          this.put(x, y, z, id);
         }
       }
     }
   }
 
+  /** Pick an ore for one deep cell, or keep the stone it already was. */
+  oreAt(x, y, z, depth, fallback) {
+    const s = this.seed;
+    const vein = noise3(x * 0.21 + 3.1, y * 0.21, z * 0.21 + 7.7, s + 31);
+    const pocket = fbm3(x * 0.11, y * 0.11, z * 0.11, s + 37, 2);
+    if (vein > 0.7 && pocket > 0.42) return AMBER;
+    if (vein < 0.15 && depth > 5) return LUMEN;
+    if (vein > 0.58 && depth > 7 && pocket < 0.55) return PALE;
+    return fallback;
+  }
+
+  /** True where a tunnel should be carved: a narrow band around a noise iso-surface. */
+  caveAt(x, y, z, seed) {
+    if (y < Y0 + 2) return false;
+    const tunnel = fbm3(x * 0.085, y * 0.16, z * 0.085, seed, 2);
+    if (Math.abs(tunnel - 0.5) > 0.055) return false;
+    const chamber = noise3(x * 0.07, y * 0.11, z * 0.07, seed + 401);
+    return chamber > 0.28;
+  }
+
   /**
-   * The sky island hangs above, upside down: its walkable face is its underside, so the
-   * thickness grows toward the middle and the rim is a thin lip you can fall past.
+   * The sky island is flipped: its underside is the walking surface, so it grows thicker
+   * toward the middle and thins to a lip at the rim. Its top is where a bridge from below
+   * would arrive.
    */
-  buildSkyIsland() {
+  buildSky() {
     const s = CONFIG.sky;
     const seed = this.seed;
     for (let x = 0; x < W; x++) {
       for (let z = 0; z < D; z++) {
-        const r = Math.hypot(x - s.cx, z - s.cz);
-        const edge = s.radius + (fbm2(x * 0.1, z * 0.1, seed + 41, 2) - 0.5) * 6;
-        if (r > edge) continue;
-        const fall = Math.min(1, Math.max(0, 1 - r / edge));
-        const under = Math.round(s.underside + (fbm2(x * 0.07, z * 0.07, seed + 53, 3) - 0.5) * 7);
-        const top = Math.round(under + 3 + s.thickness * Math.pow(fall, 1.15));
-        for (let y = under; y <= top; y++) {
-          const depth = y - under;
+        const dist = Math.hypot(x - s.cx, z - s.cz);
+        const edge = s.radius + (fbm2(x * 0.1, z * 0.1, seed + 41, 2) - 0.5) * 7;
+        if (dist > edge) continue;
+
+        const rim = Math.min(1, Math.max(0, 1 - dist / edge));
+        const underside = Math.round(
+          s.underside + (fbm2(x * 0.07, z * 0.07, seed + 53, 3) - 0.5) * 8,
+        );
+        const ceiling = Math.round(underside + 3 + s.thickness * Math.pow(rim, 1.15));
+
+        for (let y = underside; y <= ceiling; y++) {
+          const depth = y - underside;
           let id = depth < 3 ? NIGHT : STONE;
           if (depth === 0) {
             const glow = noise3(x * 0.19, y * 0.19, z * 0.19, seed + 91);
-            if (glow > 0.63) id = LUMEN;
+            if (glow > 0.64) id = LUMEN;
             else if (glow < 0.2) id = AMBER;
+          } else if (depth > 2 && this.caveAt(x, y, z, seed + 211)) {
+            id = AIR;
           }
-          this.blocks[this.index(x, y, z)] = id;
+          this.put(x, y, z, id);
         }
       }
     }
@@ -142,23 +243,26 @@ export class World {
     const g = CONFIG.ground;
     const rand = rngStream(this.seed + 999);
     let planted = 0;
-    for (let attempt = 0; attempt < 90 && planted < 9; attempt++) {
-      const x = rand.int(8, W - 9);
-      const z = rand.int(8, D - 9);
-      const r = Math.hypot(x - g.cx, z - g.cz);
-      if (r > g.radius - 4 || r < 4) continue;
-      const top = this.topSolid(x, z, 40);
+    for (let attempt = 0; attempt < 120 && planted < 10; attempt++) {
+      const x = rand.int(7, W - 8);
+      const z = rand.int(7, D - 8);
+      const dist = Math.hypot(x - g.cx, z - g.cz);
+      if (dist > g.radius - 5 || dist < 4) continue;
+      const top = this.topSolid(x, z, 48);
       if (this.get(x, top, z) !== MOSS) continue;
+
       const trunk = rand.int(3, 5);
       for (let i = 1; i <= trunk; i++) this.set(x, top + i, z, PALE);
-      const cy = top + trunk;
+
+      const crown = top + trunk;
       for (let dx = -2; dx <= 2; dx++) {
         for (let dz = -2; dz <= 2; dz++) {
           for (let dy = 0; dy <= 2; dy++) {
-            const dist = Math.abs(dx) + Math.abs(dz) + dy;
-            if (dist > 3) continue;
+            if (Math.abs(dx) + Math.abs(dz) + dy > 3) continue;
             if (dx === 0 && dz === 0 && dy < 2) continue;
-            if (this.get(x + dx, cy + dy, z + dz) === AIR) this.set(x + dx, cy + dy, z + dz, LEAF);
+            if (this.get(x + dx, crown + dy, z + dz) === AIR) {
+              this.set(x + dx, crown + dy, z + dz, LEAF);
+            }
           }
         }
       }
@@ -166,109 +270,131 @@ export class World {
     }
   }
 
+  /** Pads near the middle of each island, so a flip is always close at hand. */
   placePads() {
-    const cx = CONFIG.ground.cx;
-    const cz = CONFIG.ground.cz;
-    const spots = [
-      { x: cx + 5, z: cz + 3 },
-      { x: cx - 7, z: cz - 4 },
+    const g = CONFIG.ground;
+    const groundSpots = [
+      { x: g.cx + 5, z: g.cz + 3 },
+      { x: g.cx - 7, z: g.cz - 4 },
     ];
-    for (const spot of spots) {
-      const top = this.topSolid(spot.x, spot.z, 40);
-      const y = top + 1;
+    for (const spot of groundSpots) {
+      const y = this.topSolid(spot.x, spot.z, 48) + 1;
       this.set(spot.x, y, spot.z, PAD);
-      this.set(spot.x, y + 1, spot.z, AIR);
-      this.pads.push({ x: spot.x + 0.5, y: y + 0.5, z: spot.z + 0.5, gravity: -1 });
     }
-    const sx = CONFIG.sky.cx;
-    const sz = CONFIG.sky.cz;
+
+    const s = CONFIG.sky;
     const skySpots = [
-      { x: sx - 4, z: sz + 3 },
-      { x: sx + 6, z: sz - 5 },
+      { x: s.cx - 4, z: s.cz + 3 },
+      { x: s.cx + 6, z: s.cz - 5 },
     ];
     for (const spot of skySpots) {
-      const under = this.bottomSolid(spot.x, spot.z, 40);
-      const y = under - 1;
+      const y = this.bottomSolid(spot.x, spot.z, 40);
+      // Replace the underside block itself: from below, the pad is the floor you land on.
       this.set(spot.x, y, spot.z, PAD);
-      this.set(spot.x, y + 1, spot.z, NIGHT);
-      this.pads.push({ x: spot.x + 0.5, y: y + 0.5, z: spot.z + 0.5, gravity: 1 });
+      this.set(spot.x, y - 1, spot.z, AIR);
     }
   }
 
   placeCrystals() {
     const g = CONFIG.ground;
     const s = CONFIG.sky;
-    const ground = [
-      { x: g.cx - 12, z: g.cz + 5 },
-      { x: g.cx + 9, z: g.cz - 10 },
-      { x: g.cx - 1, z: g.cz + 13 },
+    const onGround = [
+      { x: g.cx - 10, z: g.cz + 6 },
+      { x: g.cx + 8, z: g.cz - 9 },
+      { x: g.cx - 2, z: g.cz + 12 },
     ];
-    const sky = [
-      { x: s.cx - 8, z: s.cz + 2 },
-      { x: s.cx + 6, z: s.cz + 6 },
-      { x: s.cx + 1, z: s.cz - 9 },
+    const inSky = [
+      { x: s.cx - 7, z: s.cz + 2 },
+      { x: s.cx + 5, z: s.cz + 5 },
+      { x: s.cx + 1, z: s.cz - 8 },
     ];
-    for (const spot of ground) {
-      const y = this.topSolid(spot.x, spot.z, 40);
+
+    for (const spot of onGround) {
+      const y = this.topSolid(spot.x, spot.z, 48);
+      this.clearPocket(spot.x, y + 1, spot.z);
       this.crystals.push({ x: spot.x + 0.5, y: y + 1.6, z: spot.z + 0.5, taken: false, sky: false });
     }
-    for (const spot of sky) {
+    for (const spot of inSky) {
       const y = this.bottomSolid(spot.x, spot.z, 40);
+      this.clearPocket(spot.x, y - 1, spot.z);
       this.crystals.push({ x: spot.x + 0.5, y: y - 1.5, z: spot.z + 0.5, taken: false, sky: true });
     }
   }
 
-  /** Highest solid block in a column, searched downwards from `from`. */
+  /** Make sure a crystal has air around it instead of a tree trunk or a stone lip. */
+  clearPocket(x, y, z) {
+    for (let dy = 0; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          if (this.get(x + dx, y + dy, z + dz) !== AIR) this.set(x + dx, y + dy, z + dz, AIR);
+        }
+      }
+    }
+  }
+
+  /** Highest solid block in a column, searched down from `from`. */
   topSolid(x, z, from = Y1 - 1) {
-    for (let y = from; y >= Y0; y--) if (this.isSolid(x, y, z)) return y;
+    for (let y = Math.min(from, Y1 - 1); y >= Y0; y--) if (this.isSolid(x, y, z)) return y;
     return Y0;
   }
 
-  /** Lowest solid block in a column above `from`, searched upwards. */
+  /** Lowest solid block in a column, searched up from `from`. */
   bottomSolid(x, z, from = 40) {
-    for (let y = from; y < Y1; y++) if (this.isSolid(x, y, z)) return y;
+    for (let y = Math.max(from, Y0); y < Y1; y++) if (this.isSolid(x, y, z)) return y;
     return Y1 - 1;
   }
 
   /**
-   * Voxel raycast (Amanatides/Woo): walks the grid from origin along dir and returns the first
-   * solid cell plus the face normal it was entered through. Used for mining and placing.
+   * Grid raycast (Amanatides & Woo). Returns the first solid cell, the face normal the ray
+   * entered through, and the block id, or null when nothing is hit within maxDist.
    */
   raycast(ox, oy, oz, dx, dy, dz, maxDist = CONFIG.player.reach) {
-    const len = Math.hypot(dx, dy, dz) || 1;
-    dx /= len;
-    dy /= len;
-    dz /= len;
+    const mag = Math.hypot(dx, dy, dz) || 1;
+    dx /= mag;
+    dy /= mag;
+    dz /= mag;
+
     let x = Math.floor(ox);
     let y = Math.floor(oy);
     let z = Math.floor(oz);
-    const stepX = dx > 0 ? 1 : -1;
-    const stepY = dy > 0 ? 1 : -1;
-    const stepZ = dz > 0 ? 1 : -1;
-    const tDeltaX = dx === 0 ? Infinity : Math.abs(1 / dx);
-    const tDeltaY = dy === 0 ? Infinity : Math.abs(1 / dy);
-    const tDeltaZ = dz === 0 ? Infinity : Math.abs(1 / dz);
-    let tMaxX = dx === 0 ? Infinity : ((dx > 0 ? x + 1 - ox : ox - x) * tDeltaX);
-    let tMaxY = dy === 0 ? Infinity : ((dy > 0 ? y + 1 - oy : oy - y) * tDeltaY);
-    let tMaxZ = dz === 0 ? Infinity : ((dz > 0 ? z + 1 - oz : oz - z) * tDeltaZ);
-    let normal = { x: 0, y: 0, z: 0 };
+    const stepX = dx >= 0 ? 1 : -1;
+    const stepY = dy >= 0 ? 1 : -1;
+    const stepZ = dz >= 0 ? 1 : -1;
+    const deltaX = dx === 0 ? Infinity : Math.abs(1 / dx);
+    const deltaY = dy === 0 ? Infinity : Math.abs(1 / dy);
+    const deltaZ = dz === 0 ? Infinity : Math.abs(1 / dz);
+    let tX = dx === 0 ? Infinity : (dx > 0 ? x + 1 - ox : ox - x) * deltaX;
+    let tY = dy === 0 ? Infinity : (dy > 0 ? y + 1 - oy : oy - y) * deltaY;
+    let tZ = dz === 0 ? Infinity : (dz > 0 ? z + 1 - oz : oz - z) * deltaZ;
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+
     for (let guard = 0; guard < 256; guard++) {
-      if (this.isSolid(x, y, z)) return { x, y, z, normal };
-      if (tMaxX < tMaxY && tMaxX < tMaxZ) {
-        if (tMaxX > maxDist) return null;
+      if (this.isSolid(x, y, z)) {
+        return { x, y, z, nx, ny, nz, id: this.get(x, y, z) };
+      }
+      if (tX <= tY && tX <= tZ) {
+        if (tX > maxDist) return null;
         x += stepX;
-        tMaxX += tDeltaX;
-        normal = { x: -stepX, y: 0, z: 0 };
-      } else if (tMaxY < tMaxZ) {
-        if (tMaxY > maxDist) return null;
+        tX += deltaX;
+        nx = -stepX;
+        ny = 0;
+        nz = 0;
+      } else if (tY <= tZ) {
+        if (tY > maxDist) return null;
         y += stepY;
-        tMaxY += tDeltaY;
-        normal = { x: 0, y: -stepY, z: 0 };
+        tY += deltaY;
+        nx = 0;
+        ny = -stepY;
+        nz = 0;
       } else {
-        if (tMaxZ > maxDist) return null;
+        if (tZ > maxDist) return null;
         z += stepZ;
-        tMaxZ += tDeltaZ;
-        normal = { x: 0, y: 0, z: -stepZ };
+        tZ += deltaZ;
+        nx = 0;
+        ny = 0;
+        nz = -stepZ;
       }
     }
     return null;

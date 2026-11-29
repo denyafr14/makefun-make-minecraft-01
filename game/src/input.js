@@ -1,7 +1,15 @@
-// SKYFALL — keyboard and mouse: pointer-lock look, WASD movement, held break/place clicks,
-// the number-key and wheel block picker, G for the gravity flip and R to restart.
+// SKYFALL — desktop input.
+//
+// Pointer-lock mouse look, WASD/arrow movement, held mine and place buttons, a number-key
+// and wheel block picker, G for gravity and R for restart. Nothing here knows about the
+// simulation: it collects intent, and the game drains it once per fixed step.
 
 import { CONFIG, PLACEABLE } from './config.js';
+
+const MOVE_KEYS = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
+]);
 
 export class Input {
   constructor(canvas, handlers = {}) {
@@ -11,104 +19,145 @@ export class Input {
     this.lookX = 0;
     this.lookY = 0;
     this.locked = false;
-    this.actions = [];
-    this.held = { break: false, place: false };
-    this.repeat = 0;
     this.selected = 0;
+    this.actions = [];
+    this.held = { mine: false, place: false };
+    this.mineTimer = 0;
+    this.placeTimer = 0;
+    // Latched until the next step consumes it, so a tap between two steps still jumps.
+    this.jumpQueued = false;
 
-    window.addEventListener('keydown', (e) => this.onKeyDown(e));
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => {
-      this.keys.clear();
-      this.held.break = false;
-      this.held.place = false;
-    });
-    document.addEventListener('mousemove', (e) => {
-      if (!this.locked) return;
-      this.lookX += e.movementX || 0;
-      this.lookY += e.movementY || 0;
-    });
-    canvas.addEventListener('mousedown', (e) => this.onMouseDown(e));
-    window.addEventListener('mouseup', (e) => {
-      if (e.button === 0) this.held.break = false;
-      if (e.button === 2) this.held.place = false;
-    });
-    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-    window.addEventListener('wheel', (e) => {
-      if (!this.locked) return;
-      e.preventDefault();
-      this.cycle(e.deltaY > 0 ? 1 : -1);
-    }, { passive: false });
-    document.addEventListener('pointerlockchange', () => {
-      this.locked = document.pointerLockElement === canvas;
-      if (!this.locked) {
-        this.held.break = false;
-        this.held.place = false;
-      }
-      this.handlers.onLockChange?.(this.locked);
-    });
-    canvas.addEventListener('click', () => {
-      if (this.locked) return;
-      if (this.handlers.onCanvasClick && !this.handlers.onCanvasClick()) return;
-      this.lock();
-    });
+    window.addEventListener('keydown', (event) => this.handleKeyDown(event));
+    window.addEventListener('keyup', (event) => this.keys.delete(event.code));
+    window.addEventListener('blur', () => this.release());
+    document.addEventListener('mousemove', (event) => this.handleMouseMove(event));
+    window.addEventListener('mouseup', (event) => this.handleMouseUp(event));
+    window.addEventListener('wheel', (event) => this.handleWheel(event), { passive: false });
+    canvas.addEventListener('mousedown', (event) => this.handleMouseDown(event));
+    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+    canvas.addEventListener('click', () => this.handleCanvasClick());
+    document.addEventListener('pointerlockchange', () => this.handleLockChange());
+    document.addEventListener('pointerlockerror', () => this.release());
   }
+
+  // ---- pointer lock -----------------------------------------------------
 
   lock() {
-    if (!this.canvas.requestPointerLock) return;
-    // Newer Chrome returns a promise that rejects without a user gesture; a paused or
-    // programmatic restart must not leave an unhandled rejection in the console.
-    const request = this.canvas.requestPointerLock();
-    if (request && typeof request.catch === 'function') request.catch(() => {});
+    if (this.locked || !this.canvas.requestPointerLock) return;
+    try {
+      const pending = this.canvas.requestPointerLock();
+      // Chrome rejects a lock requested without a fresh user gesture; never leave that
+      // promise unhandled.
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {
+      // A browser without pointer lock keeps keyboard controls only.
+    }
   }
 
-  onKeyDown(e) {
-    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) {
-      e.preventDefault();
-    }
+  handleLockChange() {
+    this.locked = document.pointerLockElement === this.canvas;
+    if (!this.locked) this.release();
+    this.handlers.onLockChange?.(this.locked);
+  }
+
+  handleCanvasClick() {
+    if (this.locked) return;
+    // The title/fail/win screens own their own buttons; only a bare canvas starts a lock.
+    if (this.handlers.onCanvasClick && !this.handlers.onCanvasClick()) return;
+    this.lock();
+  }
+
+  // ---- events -----------------------------------------------------------
+
+  handleKeyDown(e) {
+    if (MOVE_KEYS.has(e.code)) e.preventDefault();
     this.keys.add(e.code);
     if (e.repeat) return;
-    if (e.code === 'KeyG') this.handlers.onFlip?.();
-    if (e.code === 'KeyR') this.handlers.onRestart?.();
-    const digit = /^Digit([1-9])$/.exec(e.code);
-    if (digit) this.select(Number(digit[1]) - 1);
-  }
 
-  onMouseDown(e) {
-    if (!this.locked) return;
-    if (e.button === 0) {
-      this.held.break = true;
-      this.repeat = CONFIG.player.breakRepeat;
-      this.actions.push('break');
-    } else if (e.button === 2) {
-      this.held.place = true;
-      this.repeat = CONFIG.player.breakRepeat;
-      this.actions.push('place');
+    if (e.code === 'KeyG') {
+      this.handlers.onFlip?.();
+    } else if (e.code === 'KeyR') {
+      this.handlers.onRestart?.();
+      this.release();
+    } else if (e.code === 'Space') {
+      this.jumpQueued = true;
+    } else {
+      const digit = /^Digit([1-9])$/.exec(e.code);
+      if (digit) this.choose(Number(digit[1]) - 1);
     }
   }
 
-  select(index) {
+  handleMouseMove(e) {
+    if (!this.locked) return;
+    this.lookX += e.movementX || 0;
+    this.lookY += e.movementY || 0;
+  }
+
+  handleMouseDown(e) {
+    if (!this.locked) return;
+    e.preventDefault();
+    if (e.button === 0) {
+      this.held.mine = true;
+      this.mineTimer = 0;
+    } else if (e.button === 2) {
+      this.held.place = true;
+      this.placeTimer = 0;
+    }
+  }
+
+  handleMouseUp(e) {
+    if (e.button === 0) this.held.mine = false;
+    if (e.button === 2) this.held.place = false;
+  }
+
+  handleWheel(e) {
+    if (!this.locked) return;
+    e.preventDefault();
+    this.cycle(e.deltaY > 0 ? 1 : -1);
+  }
+
+  // ---- block picker -----------------------------------------------------
+
+  /** Pick a hotbar slot by index; out-of-range digits are ignored instead of wrapping. */
+  choose(index) {
     if (index < 0 || index >= PLACEABLE.length) return;
+    this.setSelected(index);
+  }
+
+  /** Move the selection by `delta` slots, wrapping at both ends. */
+  cycle(delta) {
+    const count = PLACEABLE.length;
+    if (count === 0) return;
+    this.setSelected(((this.selected + delta) % count + count) % count);
+  }
+
+  setSelected(index) {
+    if (index === this.selected) return;
     this.selected = index;
     this.handlers.onSelect?.(index);
   }
 
-  cycle(dir) {
-    const n = PLACEABLE.length;
-    this.select((this.selected + dir + n) % n);
-  }
+  // ---- per-step draining ------------------------------------------------
 
-  /** The movement controls for one simulation step. */
+  /** Movement intent for one simulation step. Clears the latched jump. */
   controls() {
     const k = this.keys;
+    const jumpPressed = this.jumpQueued;
+    this.jumpQueued = false;
     return {
-      forward: (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0),
-      strafe: (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0),
+      forward:
+        (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) -
+        (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0),
+      strafe:
+        (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) -
+        (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0),
       jump: k.has('Space'),
+      jumpPressed,
+      sprint: k.has('ShiftLeft') || k.has('ShiftRight'),
     };
   }
 
-  /** Look delta accumulated since the last step, in pointer pixels. */
+  /** Accumulated look delta since the previous step. */
   takeLook() {
     const out = { x: this.lookX, y: this.lookY };
     this.lookX = 0;
@@ -116,28 +165,41 @@ export class Input {
     return out;
   }
 
-  /** Break/place clicks that happened since the last step, with held-button repeating. */
+  /** Mine/place requests since the last step, including repeats from a held button. */
   takeActions(dt) {
     const out = this.actions;
     this.actions = [];
-    if (this.held.break || this.held.place) {
-      this.repeat -= dt;
-      if (this.repeat <= 0) {
-        out.push(this.held.break ? 'break' : 'place');
-        this.repeat = CONFIG.player.breakRepeat;
-      }
-    } else {
-      this.repeat = 0;
+
+    this.mineTimer = this.held.mine ? this.mineTimer - dt : 0;
+    this.placeTimer = this.held.place ? this.placeTimer - dt : 0;
+    if (this.held.mine && this.mineTimer <= 0) {
+      out.push('mine');
+      this.mineTimer = CONFIG.player.breakRepeat;
+    }
+    if (this.held.place && this.placeTimer <= 0) {
+      out.push('place');
+      this.placeTimer = CONFIG.player.breakRepeat * 1.15;
     }
     return out;
   }
 
-  clear() {
+  // ---- teardown ---------------------------------------------------------
+
+  /** Drop every held key, button and pending gesture. */
+  release() {
     this.keys.clear();
-    this.held.break = false;
+    this.held.mine = false;
     this.held.place = false;
-    this.actions = [];
+    this.actions.length = 0;
     this.lookX = 0;
     this.lookY = 0;
+    this.mineTimer = 0;
+    this.placeTimer = 0;
+    this.jumpQueued = false;
+  }
+
+  clear() {
+    this.release();
+    this.selected = 0;
   }
 }

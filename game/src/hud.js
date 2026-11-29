@@ -1,153 +1,187 @@
-// SKYFALL — the heads-up display and the screens around the game: crystal pips, lives, the
-// gravity badge, the block picker, short toasts, and the title, paused, fail and win screens.
+// SKYFALL — the heads-up display and the full-screen states around play.
+//
+// Crystal count, pips and progress bar, lives, nearest crystal, which way is down, the
+// block hotbar, a toast line, and the title, pause, fail and win screens. This file is pure
+// DOM: the game tells it values, and it decides what actually needs to change on screen.
 
-import { PLACEABLE, CONFIG } from './config.js';
+import { CONFIG, PLACEABLE } from './config.js';
 
-const hex = (n) => `#${n.toString(16).padStart(6, '0')}`;
+const cssColor = (value) => `#${value.toString(16).padStart(6, '0')}`;
 
 export class Hud {
-  constructor(onStart, onRestart) {
+  constructor({ onStart, onRestart } = {}) {
     this.onStart = onStart;
     this.onRestart = onRestart;
-    this.el = (id) => document.getElementById(id);
-    this.hud = this.el('hud');
-    this.crystals = this.el('crystalCount');
-    this.pips = this.el('pips');
-    this.lifePips = this.el('lifePips');
-    this.nearest = this.el('nearest');
-    this.gravityCard = this.el('gravityCard');
-    this.gravityWord = this.el('gravityWord');
-    this.gravityArrow = this.el('gravityArrow');
-    this.gravityHint = this.el('gravityHint');
-    this.toastEl = this.el('toast');
-    this.hotbar = this.el('hotbar');
+    this.$ = (id) => document.getElementById(id);
+
+    this.hud = this.$('hud');
+    this.crystalCount = this.$('crystalCount');
+    this.crystalBar = this.$('crystalFill');
+    this.pips = this.$('pips');
+    this.lifePips = this.$('lifePips');
+    this.nearest = this.$('nearest');
+    this.gravityCard = this.$('gravityCard');
+    this.gravityLabel = this.$('gravityLabel');
+    this.gravityHint = this.$('gravityHint');
+    this.toast = this.$('toast');
+    this.hotbar = this.$('hotbar');
     this.screens = {
-      title: this.el('titleScreen'),
-      fail: this.el('failScreen'),
-      win: this.el('winScreen'),
-      pause: this.el('pauseScreen'),
+      title: this.$('titleScreen'),
+      play: null,
+      pause: this.$('pauseScreen'),
+      fail: this.$('failScreen'),
+      win: this.$('winScreen'),
     };
-    this.last = {};
-    this.toastTimer = 0;
+    this.slots = [];
+    this.shown = {};
+    this.toastLeft = 0;
+    this.screen = '';
+
     this.buildPips();
     this.buildHotbar();
+    this.bindButtons();
+  }
 
-    const play = this.el('playButton');
-    play.addEventListener('click', (e) => {
-      e.stopPropagation();
+  bindButtons() {
+    this.$('playButton')?.addEventListener('click', (event) => {
+      event.stopPropagation();
       this.onStart?.();
     });
+    // Retry is the same action as R; giving it a real button makes the end screens usable
+    // with the mouse, since the pointer lock has already been released there.
+    for (const id of ['retryFail', 'retryWin']) {
+      this.$(id)?.addEventListener('click', (event) => {
+        event.stopPropagation();
+        this.onRestart?.();
+      });
+    }
   }
 
   buildPips() {
-    this.pips.innerHTML = '';
+    this.pips.replaceChildren();
     for (let i = 0; i < CONFIG.crystals; i++) {
-      const pip = document.createElement('div');
+      const pip = document.createElement('span');
       pip.className = 'pip';
       this.pips.appendChild(pip);
     }
-    this.lifePips.innerHTML = '';
+    this.lifePips.replaceChildren();
     for (let i = 0; i < CONFIG.lives; i++) {
-      const life = document.createElement('div');
+      const life = document.createElement('span');
       life.className = 'life';
       this.lifePips.appendChild(life);
     }
   }
 
   buildHotbar() {
-    this.hotbar.innerHTML = '';
-    this.slots = PLACEABLE.map((block, index) => {
-      const slot = document.createElement('div');
+    this.hotbar.replaceChildren();
+    this.slots = PLACEABLE.map((definition, index) => {
+      const slot = document.createElement('button');
+      slot.type = 'button';
       slot.className = 'slot';
-      const swatch = document.createElement('div');
+      slot.title = `${definition.name} (${index + 1})`;
+      slot.tabIndex = -1;
+
+      const swatch = document.createElement('span');
       swatch.className = 'swatch';
-      swatch.style.background = hex(block.color);
-      const name = document.createElement('div');
+      swatch.style.background = cssColor(definition.color);
+
+      const name = document.createElement('span');
       name.className = 'slotName';
-      name.textContent = block.name;
-      const key = document.createElement('div');
+      name.textContent = definition.name;
+
+      const key = document.createElement('span');
       key.className = 'slotKey mono';
       key.textContent = String(index + 1);
+
       slot.append(swatch, name, key);
       this.hotbar.appendChild(slot);
       return slot;
     });
   }
 
-  /** Show exactly one of the full-screen states, or 'play' for the bare HUD. */
+  /** Show one state: 'title' | 'play' | 'pause' | 'fail' | 'win'. */
   showScreen(state) {
-    for (const [name, node] of Object.entries(this.screens)) node.classList.toggle('on', name === state);
+    if (this.screen === state) return;
+    this.screen = state;
+    for (const [name, node] of Object.entries(this.screens)) {
+      node?.classList.toggle('on', name === state);
+    }
     this.hud.classList.toggle('on', state === 'play' || state === 'pause');
+    if (state !== 'play') this.toast.classList.remove('on');
   }
 
   setSeed(seed) {
-    const line = this.el('seedLine');
+    const line = this.$('seedLine');
     if (line) line.textContent = `SEED ${seed}`;
   }
 
   setCrystals(count) {
-    if (this.last.crystals === count) return;
-    this.last.crystals = count;
-    this.crystals.innerHTML = `${count}<small>/${CONFIG.crystals}</small>`;
+    if (this.shown.crystals === count) return;
+    this.shown.crystals = count;
+    this.crystalCount.innerHTML = `${count}<small>/${CONFIG.crystals}</small>`;
     [...this.pips.children].forEach((pip, i) => pip.classList.toggle('full', i < count));
+    if (this.crystalBar) this.crystalBar.style.width = `${(count / CONFIG.crystals) * 100}%`;
   }
 
   setLives(lives) {
-    if (this.last.lives === lives) return;
-    this.last.lives = lives;
-    [...this.lifePips.children].forEach((pip, i) => pip.classList.toggle('gone', i >= lives));
+    if (this.shown.lives === lives) return;
+    this.shown.lives = lives;
+    [...this.lifePips.children].forEach((life, i) => life.classList.toggle('gone', i >= lives));
   }
 
   setGravity(inverted) {
-    if (this.last.inverted === inverted) return;
-    this.last.inverted = inverted;
+    if (this.shown.inverted === inverted) return;
+    this.shown.inverted = inverted;
     this.gravityCard.classList.toggle('up', inverted);
-    this.gravityWord.innerHTML = '<span id="gravityArrow">▼</span>' + (inverted ? 'UP' : 'DOWN');
-    this.gravityArrow = this.el('gravityArrow');
-    this.gravityHint.textContent = inverted ? 'Mining the sky island' : 'G to flip';
+    this.gravityLabel.textContent = inverted ? 'UP' : 'DOWN';
+    this.gravityHint.textContent = inverted ? 'sky island is the floor' : 'G to flip';
+    // Restart the one-shot pulse on every flip without forcing a layout read.
+    this.gravityCard.classList.remove('pulse');
+    void this.gravityCard.offsetWidth;
+    this.gravityCard.classList.add('pulse');
   }
 
   setSelection(index) {
-    if (this.last.selected === index) return;
-    this.last.selected = index;
+    if (this.shown.selected === index) return;
+    this.shown.selected = index;
     this.slots.forEach((slot, i) => slot.classList.toggle('sel', i === index));
   }
 
   setNearest(distance) {
     const text = distance == null ? 'all found' : `nearest ${Math.round(distance)} m`;
-    if (this.last.nearest === text) return;
-    this.last.nearest = text;
+    if (this.shown.nearest === text) return;
+    this.shown.nearest = text;
     this.nearest.textContent = text;
   }
 
-  flash(text, seconds = 2.2) {
-    this.toastEl.textContent = text;
-    this.toastEl.classList.add('on');
-    this.toastTimer = seconds;
+  flash(message, seconds = 2.2) {
+    this.toast.textContent = message;
+    this.toast.classList.add('on');
+    this.toastLeft = seconds;
   }
 
   tick(dt) {
-    if (this.toastTimer > 0) {
-      this.toastTimer -= dt;
-      if (this.toastTimer <= 0) this.toastEl.classList.remove('on');
-    }
+    if (this.toastLeft <= 0) return;
+    this.toastLeft -= dt;
+    if (this.toastLeft <= 0) this.toast.classList.remove('on');
   }
 
   showFail(stats) {
-    this.el('failCrystals').textContent = `${stats.crystals} / ${CONFIG.crystals}`;
-    this.el('failFlips').textContent = String(stats.flips);
-    this.el('failPlaced').textContent = String(stats.placed);
+    this.$('failCrystals').textContent = `${stats.crystals} / ${CONFIG.crystals}`;
+    this.$('failFlips').textContent = String(stats.flips);
+    this.$('failPlaced').textContent = String(stats.placed);
     this.showScreen('fail');
   }
 
   showWin(stats) {
-    this.el('winLives').textContent = String(stats.lives);
-    this.el('winFlips').textContent = String(stats.flips);
-    this.el('winTime').textContent = stats.time;
+    this.$('winLives').textContent = String(stats.lives);
+    this.$('winFlips').textContent = String(stats.flips);
+    this.$('winTime').textContent = stats.time;
     this.showScreen('win');
   }
 
+  /** Forget cached values so the next setter redraws even when the value is unchanged. */
   resetCache() {
-    this.last = {};
+    this.shown = {};
   }
 }
